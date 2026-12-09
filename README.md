@@ -64,7 +64,7 @@ Important constraints:
    (with matches shown as they are found). Later searches answer from memory: the app
    loads only schedules created since the index was built and re-reads each displayed
    match from Stripe, so started, canceled, or edited schedules drop out. The index is
-   rebuilt in the background once it is 15 minutes old, lives only in memory (about
+   rebuilt slowly in the background once it is 60 minutes old, lives only in memory (about
    5 MB per 15,000 schedules), is discarded when you switch account or mode, and is not
    used above 100,000 future schedules, where each search scans instead.
 8. As a safety stop, each batch loads at most 1,000 pages (100,000 schedules). A longer

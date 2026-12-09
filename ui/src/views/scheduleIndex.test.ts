@@ -258,6 +258,57 @@ describe('schedule index', () => {
     expect(fake.calls.length).toBeLessThan(40);
   });
 
+  it('rebuilds through the slow background lane, one request at a time', async () => {
+    const fake = createFakeApi(fixtures(1200));
+    const background = jest.fn(fake.listSchedules);
+    let inFlight = 0;
+    let peak = 0;
+    const index = createScheduleIndex({
+      listSchedules: fake.listSchedules,
+      listSchedulesInBackground: async (params, options) => {
+        inFlight += 1;
+        peak = Math.max(peak, inFlight);
+        try {
+          return await background(params, options);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+      retrieveSchedule: fake.retrieveSchedule,
+      now,
+      sleep: async () => undefined,
+    });
+    await runIndexedSearch(index, criteria('11663'));
+    // The first build is interactive: someone is waiting on it.
+    expect(background).not.toHaveBeenCalled();
+    clock += INDEX_MAX_AGE_SECONDS + 1;
+    await runIndexedSearch(index, criteria('11663'));
+    while (index.isBuilding()) await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(background.mock.calls.length).toBeGreaterThan(1);
+    expect(peak).toBe(1);
+    expect(index.size()).toBe(1200);
+  });
+
+  it('resumes a stopped background rebuild instead of starting a second one', async () => {
+    const fake = createFakeApi(fixtures(1200));
+    const index = newIndex(fake);
+    await runIndexedSearch(index, criteria('11663'));
+    const firstBuildCalls = fake.calls.length;
+    clock += INDEX_MAX_AGE_SECONDS + 1;
+
+    index.rebuildInBackground();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    index.stopBuild();
+    index.rebuildInBackground();
+    while (index.isBuilding()) await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const rebuildCalls = fake.calls.slice(firstBuildCalls);
+    // A second scanner would start over with another unfiltered first page.
+    expect(rebuildCalls.filter((params) => params.created === undefined)).toHaveLength(1);
+    expect(index.isStale()).toBe(false);
+    expect(index.size()).toBe(1200);
+  });
+
   it('drops the index and reports too_large above the entry limit', async () => {
     const fake = createFakeApi(fixtures(500));
     const index = newIndex(fake, 250);
