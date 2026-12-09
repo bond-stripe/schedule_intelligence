@@ -46,6 +46,22 @@ jest.mock('stripe', () => ({
     },
   })),
 }));
+// The real app-wide limiter paces at 10 requests/second and outlives each test.
+// Give the view tests a fresh, effectively unlimited one per module.
+jest.mock('./stripeRequestLimiter', () => {
+  const actual = jest.requireActual('./stripeRequestLimiter');
+  return {
+    ...actual,
+    stripeRequestLimiter: actual.createRequestLimiter({
+      maxInFlight: 10_000,
+      maxPerSecond: 1_000_000,
+    }),
+    backgroundRequestLimiter: actual.createRequestLimiter({
+      maxInFlight: 10_000,
+      maxPerSecond: 1_000_000,
+    }),
+  };
+});
 jest.mock('@stripe/ui-extension-sdk/data', () => ({ useStorage: jest.fn() }));
 const mockUseStorage = useStorage as jest.MockedFunction<typeof useStorage>;
 const setStoredSearch = jest.fn();
@@ -267,6 +283,30 @@ describe('ScheduleSearchView', () => {
     expect(wrapper.find(ContextView)).toContainText('Schedule sub_sched_...ed_1');
   });
 
+  it('warns that only the first search loads every schedule', async () => {
+    const FIRST_LOAD_NOTE = 'The first search can take up to a minute';
+    const firstPage = deferredPage();
+    mockListSchedules.mockReturnValueOnce(firstPage.promise);
+    const { wrapper, update } = render(<ScheduleSearch {...getMockContextProps()} />);
+    startSearch(wrapper);
+    expect(wrapper.find(ContextView)).toContainText(FIRST_LOAD_NOTE);
+    firstPage.resolve(page([schedule(1)]));
+    await update();
+    expect(wrapper.find(ContextView)).not.toContainText(FIRST_LOAD_NOTE);
+
+    // A repeat search answers from the index and shows no first-load note.
+    const newSchedules = deferredPage();
+    mockListSchedules.mockReturnValueOnce(newSchedules.promise);
+    requireNode(
+      wrapper.findAll(Link).find((link) => link.text === 'Start a new search')
+    ).trigger('onPress');
+    startSearch(wrapper);
+    expect(wrapper.find(ContextView)).toContainText('Searching schedules.');
+    expect(wrapper.find(ContextView)).not.toContainText(FIRST_LOAD_NOTE);
+    newSchedules.resolve(page([]));
+    await update();
+  });
+
   it('completes a parallel scan of many pages without pausing', async () => {
     const items = Array.from({ length: 1500 }, (_, i) => ({
       ...schedule(i, i === 700 ? '111' : 'other'),
@@ -329,7 +369,10 @@ describe('ScheduleSearchView', () => {
     );
   });
 
-  it('ignores a late response after canceling and starting a new search', async () => {
+  // The canceled search's request is the index build's first page. A new search
+  // adopts it rather than sending it again (that once stacked requests), and only the
+  // new search writes results.
+  it('reuses an in-flight request after canceling and starting a new search', async () => {
     const pending = deferredPage();
     mockListSchedules
       .mockReturnValueOnce(pending.promise)
@@ -343,11 +386,15 @@ describe('ScheduleSearchView', () => {
     requireNode(wrapper.find(Link)).trigger('onPress');
     startSearch(wrapper);
     await update();
+    expect(mockListSchedules).toHaveBeenCalledTimes(1);
     pending.resolve(page([schedule(1)], true));
     await update();
+    expect(wrapper.find(ContextView)).toContainText('Schedule sub_sched_...ed_1');
     expect(wrapper.find(ContextView)).toContainText('Schedule sub_sched_...ed_2');
-    expect(wrapper.find(ContextView)).not.toContainText('Schedule sub_sched_...ed_1');
     expect(mockListSchedules).toHaveBeenCalledTimes(2);
+    expect(mockListSchedules.mock.calls[1][0]).toMatchObject({
+      starting_after: 'sub_sched_1',
+    });
     expect(setStoredSearch).toHaveBeenCalledTimes(4);
   });
 

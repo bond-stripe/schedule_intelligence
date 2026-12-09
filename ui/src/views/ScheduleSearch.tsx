@@ -21,6 +21,7 @@ const ScheduleSearchView = ({ scope }: { scope: SearchScope }) => {
     updateDraft,
     search,
     loading,
+    loadingAllSchedules,
     canSearch,
     canResume,
     criteriaChanged,
@@ -90,6 +91,12 @@ const ScheduleSearchView = ({ scope }: { scope: SearchScope }) => {
             <Spinner size="small" />
             <Box>Searching schedules. Checked {scannedScheduleCount} so far.</Box>
             <Button onPress={cancelSearch}>Cancel</Button>
+          </Box>
+        )}
+        {loadingAllSchedules && (
+          <Box css={{ font: 'caption', color: 'secondary' }}>
+            The first search can take up to a minute while future schedules load. Matches
+            appear as they are found, and later searches are much faster.
           </Box>
         )}
         {search.status === 'error' && (

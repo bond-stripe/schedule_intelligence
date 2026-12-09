@@ -10,6 +10,7 @@ import {
   type ListSchedulePage,
   type SearchableSchedule,
 } from './scheduleSearchEngine';
+import { createRequestLimiter } from './stripeRequestLimiter';
 
 const schedule = (
   id: number,
@@ -261,14 +262,14 @@ describe('schedule search engine', () => {
     expect(listSchedules).toHaveBeenCalledTimes(1);
   });
 
-  it('discards an in-flight response after cancellation and can retry it', async () => {
+  it("applies a canceled run's response on resume instead of re-sending it", async () => {
     let canceled = false;
     listSchedules
       .mockImplementationOnce(async () => {
         canceled = true;
         return page([schedule(1)], true);
       })
-      .mockResolvedValueOnce(page([schedule(1)]));
+      .mockResolvedValueOnce(page([schedule(2)]));
     const search = newSearch();
     const onProgress = jest.fn();
     expect(await search.runBatch({ isCanceled: () => canceled, onProgress })).toEqual({
@@ -277,8 +278,13 @@ describe('schedule search engine', () => {
       scannedScheduleCount: 0,
     });
     expect(onProgress).not.toHaveBeenCalled();
-    expect((await search.runBatch()).results).toHaveLength(1);
-    expect(listSchedules.mock.calls[1][0]).toEqual(listSchedules.mock.calls[0][0]);
+    expect((await search.runBatch()).results).toHaveLength(2);
+    expect(listSchedules).toHaveBeenCalledTimes(2);
+    expect(listSchedules.mock.calls[1][0]).toEqual({
+      scheduled: true,
+      limit: 100,
+      starting_after: 'sub_sched_1',
+    });
   });
 
   it('makes no request if already canceled', async () => {
@@ -574,6 +580,88 @@ describe('parallel schedule scan', () => {
     const result = await second;
     expect(result).toMatchObject({ status: 'complete', scannedScheduleCount: 2345 });
     expect(result.results.map((row) => row.scheduleId)).toEqual(expectedMatches(items));
+  });
+
+  // Regression: each cancel/navigate-and-resume re-sent the ranges whose
+  // requests were still out, so one session reached 40 concurrent list requests.
+  it('does not stack in-flight requests across cancel and resume cycles', async () => {
+    let inFlight = 0;
+    let peak = 0;
+    const held: Array<() => void> = [];
+    let released = false;
+    const calls: Stripe.SubscriptionScheduleListParams[] = [];
+    const listSchedules: ListSchedulePage = async (params) => {
+      calls.push(params);
+      if (calls.length === 1) {
+        return {
+          data: [
+            { ...schedule(1, 'other'), created: 1_000_000 },
+            { ...schedule(2, 'other'), created: 999_000 },
+          ],
+          has_more: true,
+        };
+      }
+      inFlight += 1;
+      peak = Math.max(peak, inFlight);
+      if (!released) await new Promise<void>((resolve) => held.push(resolve));
+      inFlight -= 1;
+      return { data: [], has_more: false };
+    };
+    const scan = createScheduleSearch({
+      listSchedules,
+      accountNumber: '111',
+      confirmationNumber: '',
+    });
+    for (let cycle = 0; cycle < 5; cycle += 1) {
+      let canceled = false;
+      void scan.runBatch({ isCanceled: () => canceled });
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      canceled = true;
+    }
+    expect(peak).toBeLessThanOrEqual(SCAN_CONCURRENCY);
+    const keys = calls.slice(1).map((params) => JSON.stringify(params));
+    expect(new Set(keys).size).toBe(keys.length);
+
+    const resumed = scan.runBatch();
+    released = true;
+    held.splice(0).forEach((release) => release());
+    await expect(resumed).resolves.toMatchObject({ status: 'complete' });
+    expect(peak).toBeLessThanOrEqual(SCAN_CONCURRENCY);
+  });
+
+  it('stops retrying a rate-limited page once its run is canceled', async () => {
+    let canceled = false;
+    const listSchedules = jest.fn<
+      ReturnType<ListSchedulePage>,
+      Parameters<ListSchedulePage>
+    >(async () => {
+      throw Object.assign(new Error('Too many requests'), { statusCode: 429 });
+    });
+    const scan = createScheduleSearch({
+      listSchedules,
+      accountNumber: '111',
+      confirmationNumber: '',
+      sleep: async () => {
+        canceled = true;
+      },
+    });
+    await expect(scan.runBatch({ isCanceled: () => canceled })).resolves.toMatchObject({
+      status: 'canceled',
+    });
+    expect(listSchedules).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays within a shared request limiter for a whole scan', async () => {
+    const limiter = createRequestLimiter({ maxInFlight: 2, maxPerSecond: 1000 });
+    const items = fixtures(1200);
+    const fake = createFakeApi(items);
+    const result = await search(fake, {
+      listSchedules: (params, options) =>
+        limiter.run(() => fake.list(params), options?.isCanceled),
+    }).runBatch();
+    expect(result).toMatchObject({ status: 'complete', scannedScheduleCount: 1200 });
+    expect(fake.maxInFlight()).toBeLessThanOrEqual(2);
+    expect(limiter.stats().peakInFlight).toBe(2);
   });
 
   it('stops all ranges at match 51 and lists retained matches newest first', async () => {

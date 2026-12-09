@@ -1,13 +1,16 @@
 import type Stripe from 'stripe';
 
 import { isTimestamp, MAX_RESULTS, type SearchResult } from './scheduleSearchData';
+import { isRequestCanceled, MAX_IN_FLIGHT_REQUESTS } from './stripeRequestLimiter';
 
 export const PAGE_SIZE = 100;
 // A safety stop, not a normal pause: 1,000 pages is 100,000 schedules.
 export const MAX_PAGES_PER_BATCH = 1000;
-// List requests share the account's per-endpoint rate limit with every other
-// Dashboard user and the account's own integration, so keep this modest.
-export const SCAN_CONCURRENCY = 8;
+// List requests share the account's per-endpoint rate and concurrency limits with
+// every other Dashboard user and the account's own integration. The app-wide
+// limiter (stripeRequestLimiter) is the real cap; this only sets how many created
+// ranges one scan splits into, so it never exceeds that cap.
+export const SCAN_CONCURRENCY = MAX_IN_FLIGHT_REQUESTS;
 const MIN_SCAN_CONCURRENCY = 2;
 const MAX_RATE_LIMIT_RETRIES = 4;
 export const CUSTOMER_LOOKUP_CONCURRENCY = 5;
@@ -32,8 +35,12 @@ export type SearchableSchedule = Pick<
     >[];
   };
 
+/** `isCanceled` lets a request limiter drop a queued request nobody needs anymore. */
+export type RequestOptions = { isCanceled?: () => boolean };
+
 export type ListSchedulePage = (
-  params: Stripe.SubscriptionScheduleListParams
+  params: Stripe.SubscriptionScheduleListParams,
+  options?: RequestOptions
 ) => Promise<{ data: SearchableSchedule[]; has_more: boolean }>;
 
 export type SearchProgress = {
@@ -169,7 +176,10 @@ const isRateLimited = (error: unknown) => {
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
 type PageOutcome = { range: ScanRange; rateLimited: number } & (
-  { page: Awaited<ReturnType<ListSchedulePage>> } | { error: unknown }
+  | { page: Awaited<ReturnType<ListSchedulePage>> }
+  | { error: unknown }
+  // Dropped before it was sent, or abandoned between retries; the range is unchanged.
+  | { canceled: true }
 );
 
 export type ScannerStatus = 'complete' | 'stopped' | 'paused' | 'canceled' | 'error';
@@ -208,20 +218,31 @@ export const createRangeScanner = ({
   let terminalStatus: 'complete' | 'stopped' | undefined;
   let generation = 0;
   let activeConcurrency = concurrency;
+  // Requests still out, kept across runs. The SDK cannot abort a request, so a
+  // canceled run's requests stay here and a resumed run adopts them instead of
+  // sending the same ranges again (which stacked in-flight requests per resume).
+  const pending = new Map<ScanRange, Promise<PageOutcome>>();
 
-  const fetchPage = async (range: ScanRange): Promise<PageOutcome> => {
+  const fetchPage = async (
+    range: ScanRange,
+    isObsolete: () => boolean
+  ): Promise<PageOutcome> => {
     for (let attempt = 0; ; attempt += 1) {
       try {
         return {
           range,
           rateLimited: attempt,
-          page: await listSchedules(toListParams(range)),
+          page: await listSchedules(toListParams(range), { isCanceled: isObsolete }),
         };
       } catch (error) {
+        if (isRequestCanceled(error))
+          return { range, rateLimited: attempt, canceled: true };
         if (!isRateLimited(error) || attempt >= MAX_RATE_LIMIT_RETRIES) {
           return { range, rateLimited: attempt, error };
         }
         await sleep(500 * 2 ** attempt + Math.random() * 250);
+        // Do not keep retrying for a run that no longer needs the page.
+        if (isObsolete()) return { range, rateLimited: attempt + 1, canceled: true };
       }
     }
   };
@@ -272,7 +293,6 @@ export const createRangeScanner = ({
     generation += 1;
     const runGeneration = generation;
     const isObsolete = () => generation !== runGeneration || isCanceled();
-    const inFlight = new Map<ScanRange, Promise<PageOutcome>>();
     let pagesRequested = 0;
 
     for (;;) {
@@ -282,19 +302,20 @@ export const createRangeScanner = ({
         return { status: terminalStatus };
       }
       for (const range of unfinished) {
-        if (inFlight.size >= activeConcurrency || pagesRequested >= maxPagesPerBatch) {
+        if (pending.size >= activeConcurrency || pagesRequested >= maxPagesPerBatch) {
           break;
         }
-        if (inFlight.has(range)) continue;
+        if (pending.has(range)) continue;
         pagesRequested += 1;
-        inFlight.set(range, fetchPage(range));
+        pending.set(range, fetchPage(range, isObsolete));
       }
-      if (inFlight.size === 0) return { status: 'paused' };
+      if (pending.size === 0) return { status: 'paused' };
 
-      // The SDK cannot abort an in-flight request. Discard its response if obsolete.
-      const outcome = await Promise.race(inFlight.values());
+      // An obsolete run leaves the outcome in `pending` for the next run to apply.
+      const outcome = await Promise.race(pending.values());
       if (isObsolete()) return { status: 'canceled' };
-      inFlight.delete(outcome.range);
+      pending.delete(outcome.range);
+      if ('canceled' in outcome) continue;
       if (outcome.rateLimited > 0) {
         activeConcurrency = Math.max(
           Math.min(MIN_SCAN_CONCURRENCY, concurrency),
@@ -310,9 +331,9 @@ export const createRangeScanner = ({
       }
 
       const waitingRanges = unfinished.filter(
-        (range) => range !== outcome.range && !inFlight.has(range)
+        (range) => range !== outcome.range && !pending.has(range)
       ).length;
-      const idleSlots = Math.max(0, activeConcurrency - inFlight.size - waitingRanges);
+      const idleSlots = Math.max(0, activeConcurrency - pending.size - waitingRanges);
       const applied = applyPage(outcome.range, outcome.page, idleSlots);
       if (applied === 'invalid_cursor') {
         return {

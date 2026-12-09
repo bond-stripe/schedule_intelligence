@@ -2,6 +2,7 @@ import {
   createRangeScanner,
   toSearchResult,
   type ListSchedulePage,
+  type RequestOptions,
   type ScanOutcome,
   type SearchableSchedule,
   type SearchProgress,
@@ -13,6 +14,7 @@ import {
   type SearchScope,
 } from './scheduleSearchData';
 import type { SearchCriteria } from './scheduleSearchDates';
+import { BACKGROUND_MAX_IN_FLIGHT_REQUESTS } from './stripeRequestLimiter';
 
 /**
  * An in-memory index of every future schedule in one account and mode, so repeat
@@ -20,11 +22,16 @@ import type { SearchCriteria } from './scheduleSearchDates';
  * - Memory only. Never put it in `useStorage` (multi-MB strings synced across views).
  * - One index at a time, keyed by scope; switching account or mode discards the old one.
  * - Built only when a user types or searches, never on mount.
- * - No timers: age is checked when a search runs, then rebuilt in the background.
+ * - No timers: age is checked when a search runs, then rebuilt in the background
+ *   through the slow lane (`listSchedulesInBackground`). Nobody waits on a rebuild:
+ *   searches load newly created schedules and re-read displayed matches meanwhile.
  * - Compact entries with identifiers lowercased once.
  * - Above MAX_INDEXED_SCHEDULES the index is dropped and searches scan instead.
  */
-export const INDEX_MAX_AGE_SECONDS = 15 * 60;
+// Account and confirmation numbers are not edited after creation, and every search
+// already loads newly created schedules and re-reads its matches, so a full rebuild is
+// housekeeping (dropping schedules that started or were canceled). Keep it rare.
+export const INDEX_MAX_AGE_SECONDS = 60 * 60;
 export const MAX_INDEXED_SCHEDULES = 100_000;
 export const VERIFY_CONCURRENCY = 5;
 
@@ -34,10 +41,16 @@ export type IndexedSchedule = Omit<SearchResult, 'customerEmail'> & {
   confirmationKey: string;
 };
 
-export type RetrieveSchedule = (scheduleId: string) => Promise<SearchableSchedule>;
+export type RetrieveSchedule = (
+  scheduleId: string,
+  options?: RequestOptions
+) => Promise<SearchableSchedule>;
 
 type IndexDependencies = {
   listSchedules: ListSchedulePage;
+  /** Used by background rebuilds; defaults to `listSchedules`. */
+  listSchedulesInBackground?: ListSchedulePage;
+  backgroundConcurrency?: number;
   retrieveSchedule: RetrieveSchedule;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -104,6 +117,8 @@ export const toResult = (entry: IndexedSchedule): SearchResult => ({
 
 export const createScheduleIndex = ({
   listSchedules,
+  listSchedulesInBackground = listSchedules,
+  backgroundConcurrency = BACKGROUND_MAX_IN_FLIGHT_REQUESTS,
   retrieveSchedule,
   now = () => Math.floor(Date.now() / 1000),
   sleep,
@@ -127,13 +142,20 @@ export const createScheduleIndex = ({
 
   const scannerOptions = { listSchedules, sleep, concurrency };
 
-  const startBuild = () => {
+  /** A first build runs at normal speed; a rebuild of a usable index runs slowly. */
+  const startBuild = (kind: 'first' | 'rebuild') => {
     const target = new Map<string, IndexedSchedule>();
     build = {
       entries: target,
       startedAt: now(),
       scanner: createRangeScanner({
         ...scannerOptions,
+        ...(kind === 'rebuild'
+          ? {
+              listSchedules: listSchedulesInBackground,
+              concurrency: backgroundConcurrency,
+            }
+          : {}),
         visit: (schedule) => {
           const entry = toIndexedSchedule(schedule);
           if (entry) target.set(entry.scheduleId, entry);
@@ -153,7 +175,7 @@ export const createScheduleIndex = ({
   const runBuild = (): Promise<BuildOutcome> => {
     if (tooLarge) return Promise.resolve({ status: 'too_large' });
     if (buildRun) return buildRun;
-    if (!build) startBuild();
+    if (!build) startBuild('first');
     const current = build;
     if (!current) return Promise.resolve({ status: 'canceled' });
     const runGeneration = buildGeneration;
@@ -240,11 +262,16 @@ export const createScheduleIndex = ({
   /** Re-reads one schedule. Returns the fresh entry if it still matches. */
   const verify = async (
     entry: IndexedSchedule,
-    criteria: SearchCriteria
+    criteria: SearchCriteria,
+    isCanceled: () => boolean = () => false
   ): Promise<IndexedSchedule | null> => {
     let fresh: IndexedSchedule | null;
     try {
-      fresh = toIndexedSchedule(await retrieveSchedule(entry.scheduleId));
+      fresh = toIndexedSchedule(
+        await retrieveSchedule(entry.scheduleId, {
+          isCanceled: () => disposed || isCanceled(),
+        })
+      );
     } catch {
       // Keep the indexed row if the check itself fails; it was valid when indexed.
       return entry;
@@ -271,7 +298,8 @@ export const createScheduleIndex = ({
     /** Starts a background rebuild; searches keep using the current index meanwhile. */
     rebuildInBackground: () => {
       if (disposed || tooLarge || buildRun) return;
-      startBuild();
+      // Resume a stopped rebuild rather than starting a second scanner beside it.
+      if (!build) startBuild('rebuild');
       void runBuild();
     },
     /**
@@ -432,7 +460,7 @@ export const runIndexedSearch = async (
     const batch = candidates.slice(checked, checked + MAX_RESULTS - confirmed.length);
     checked += batch.length;
     const fresh = await runWithConcurrency(batch, VERIFY_CONCURRENCY, (entry) =>
-      index.verify(entry, criteria)
+      index.verify(entry, criteria, isCanceled)
     );
     if (isCanceled()) {
       return { results: [], scannedScheduleCount: index.size(), status: 'canceled' };

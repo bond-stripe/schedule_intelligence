@@ -22,12 +22,20 @@ first-phase metadata locally with case-insensitive prefix matching (AND when bot
 are set). Active, completed, released, and canceled schedules are not eligible.
 
 The parallel scanner lives in `ui/src/views/scheduleSearchEngine.ts`
-(`PAGE_SIZE = 100`, `MAX_PAGES_PER_BATCH = 1000`, `SCAN_CONCURRENCY = 8`);
+(`PAGE_SIZE = 100`, `MAX_PAGES_PER_BATCH = 1000`, `SCAN_CONCURRENCY = MAX_IN_FLIGHT_REQUESTS`);
 `ScheduleSearch.tsx` renders the form and `useScheduleSearch.ts` manages its lifecycle
 and storage. The first request is unfiltered. When a page has more data, the remainder of
 its `created` range is split (`splitRange`) into disjoint, geometrically widening windows
 so up to `SCAN_CONCURRENCY` ranges load in parallel; schedules sharing one `created`
 second are followed by cursor. Rate-limited pages back off and halve the concurrency.
+Every Stripe request the app makes (list pages, schedule re-reads, customer lookups) goes
+through one app-wide limiter, `stripeRequestLimiter.ts` (`MAX_IN_FLIGHT_REQUESTS = 8`,
+`MAX_REQUESTS_PER_SECOND = 15`). A request counts as in flight until Stripe answers, even
+after its search is canceled, because the SDK cannot abort it. A resumed scan adopts the
+scanner's still-pending requests instead of re-sending them; queued requests for a canceled
+search are dropped unsent; obsolete runs stop retrying 429s; the SDK's own retries are off
+(`maxNetworkRetries: 0`). Re-sending in-flight ranges on every cancel/resume once let a
+single session reach 40 concurrent list requests in production.
 It retains up to 50 compact rows, shown newest first, and stops at the 51st match.
 Searches normally run against an in-memory **schedule index** (`scheduleIndex.ts`): one
 compact entry per future schedule, built by the same scanner the first time a user types
@@ -39,8 +47,9 @@ canceled, or edited schedules drop out; Stripe's status, not the local clock, de
 what has started. Index guardrails, all covered by `scheduleIndex.test.ts`:
 memory only (never `useStorage`); one index at a time keyed by account/mode, discarded on
 switch; built only on typing or search, never on mount; no timers, the
-`INDEX_MAX_AGE_SECONDS` (15 min) age check runs at search time and rebuilds in the
-background; compact entries with lowercased keys; above `MAX_INDEXED_SCHEDULES` (100,000)
+`INDEX_MAX_AGE_SECONDS` (60 min) age check runs at search time and rebuilds in the
+background through a slow lane (`backgroundRequestLimiter`: 1 in flight, 2/s, still inside
+the session limiter), while first builds run at normal speed; compact entries with lowercased keys; above `MAX_INDEXED_SCHEDULES` (100,000)
 the index is dropped and each search scans instead. Cancel and unmount stop index
 loading; it resumes from its unfinished ranges. Measured on 15,020 sandbox schedules the
 index is about 5 MB (~360 bytes per entry) and local matching takes under 1 ms.
@@ -55,8 +64,9 @@ Do not replace the phase-metadata workflow with it or invent a schedule metadata
 search endpoint. Always use the Subscription Schedule list API's `scheduled: true`
 parameter. `created` ranges only partition that filtered list for parallel loading; do
 not replace `scheduled: true` with a created-date scan. List requests share the account's
-per-endpoint rate limit (25/s) with other Dashboard users and the account's own integration, so do
-not raise `SCAN_CONCURRENCY` casually. The form stays visible and keeps edited criteria
+per-endpoint rate limit (25/s) and concurrency limit with other Dashboard users and the account's
+own integration, so do not raise the limiter caps or `SCAN_CONCURRENCY` casually, and never call
+the Stripe client without going through `stripeRequestLimiter`. The form stays visible and keeps edited criteria
 separate from submitted results.
 
 Schedule Ends comes from the **final** phase's `end_date`, already calculated by Stripe.
@@ -194,7 +204,8 @@ report the actual output.** Do not assert success without running the commands.
   thin-wrapper pattern (`ScheduleSearchCustomerDetail.tsx` etc.).
 - **UI tests** (Jest): render with `getMockContextProps()`, then assert on toolkit components
   via the wrapper (`wrapper.find(TextField)`, `.toContainText(...)`, `.toHaveProps(...)`).
-- **Pagination/limits**: preserve `MAX_PAGES_PER_BATCH`, `SCAN_CONCURRENCY`, and `MAX_RESULTS`.
+- **Pagination/limits**: preserve `MAX_PAGES_PER_BATCH`, `SCAN_CONCURRENCY`, `MAX_RESULTS`, and the
+  `stripeRequestLimiter` caps.
   Keep overflow, pause, cancellation, failure, and completion distinct. Resuming uses the
   existing search's criteria, matches, and unfinished `created` ranges (with their cursors). Only settled scans (complete
   or overflow) are cached; starting a new scan clears the prior result cache.

@@ -5,10 +5,12 @@ import { createHttpClient, STRIPE_API_KEY } from '@stripe/ui-extension-sdk/http_
 import {
   createScheduleSearch,
   enrichCustomerEmails,
+  type ListSchedulePage,
   type ScanOutcome,
   type SearchProgress,
 } from './scheduleSearchEngine';
 import { getScheduleIndex, peekScheduleIndex, runIndexedSearch } from './scheduleIndex';
+import { backgroundRequestLimiter, stripeRequestLimiter } from './stripeRequestLimiter';
 import {
   getSearchStorageKey,
   parseCachedSearch,
@@ -25,7 +27,16 @@ import {
 const stripe = new Stripe(STRIPE_API_KEY, {
   apiVersion: '2023-08-16',
   httpClient: createHttpClient(),
+  // The scanner owns 429 backoff; SDK retries would send extra requests behind it.
+  maxNetworkRetries: 0,
 });
+
+// Every Stripe request goes through the app-wide limiter.
+const listSchedules: ListSchedulePage = (params, options) =>
+  stripeRequestLimiter.run(
+    () => stripe.subscriptionSchedules.list(params),
+    options?.isCanceled
+  );
 
 type SearchState = SearchProgress & {
   status: 'idle' | 'loading' | ScanOutcome['status'];
@@ -66,6 +77,9 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
       : emptySearch
   );
   const [cacheWarning, setCacheWarning] = useState<string | null>(null);
+  // True while a search has to load every future schedule: the session's first
+  // search (building the index) or a scan when the account is too large to index.
+  const [loadingAllSchedules, setLoadingAllSchedules] = useState(false);
   // Searches use the in-memory schedule index unless the account is too large to
   // index, in which case each search scans on its own.
   const session = useRef<
@@ -81,8 +95,18 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
   const running = useRef(false);
   const getIndex = () =>
     getScheduleIndex({ accountId, mode }, () => ({
-      listSchedules: (params) => stripe.subscriptionSchedules.list(params),
-      retrieveSchedule: (scheduleId) => stripe.subscriptionSchedules.retrieve(scheduleId),
+      listSchedules,
+      // Rebuilds take the slow lane, which still passes through the session limiter.
+      listSchedulesInBackground: (params, options) =>
+        backgroundRequestLimiter.run(
+          () => listSchedules(params, options),
+          options?.isCanceled
+        ),
+      retrieveSchedule: (scheduleId, options) =>
+        stripeRequestLimiter.run(
+          () => stripe.subscriptionSchedules.retrieve(scheduleId),
+          options?.isCanceled
+        ),
     }));
   useEffect(
     () => () => {
@@ -116,6 +140,7 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
     if (!active || running.current) return;
     running.current = true;
     const runId = ++currentRun.current;
+    setLoadingAllSchedules(active.kind === 'scan' || !getIndex().hasUsableIndex());
     setSearch((previous) => ({ ...previous, status: 'loading', error: undefined }));
     const isCanceled = () => currentRun.current !== runId;
     const onProgress = (progress: SearchProgress) => {
@@ -137,6 +162,7 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
           onProgress,
         });
         if (indexed.status === 'too_large') {
+          if (!isCanceled()) setLoadingAllSchedules(true);
           const scan = { ...createScanSession(active.criteria), kind: 'scan' as const };
           session.current = scan;
           outcome = await scan.scanner.runBatch({ isCanceled, onProgress });
@@ -159,10 +185,12 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
     if (currentRun.current !== runId) return;
     const settled = outcome.status === 'complete' || outcome.status === 'limit_reached';
     if (settled) {
+      const isStale = () => currentRun.current !== runId;
       const results = await enrichCustomerEmails(
         outcome.results,
-        (customerId) => stripe.customers.retrieve(customerId),
-        () => currentRun.current !== runId
+        (customerId) =>
+          stripeRequestLimiter.run(() => stripe.customers.retrieve(customerId), isStale),
+        isStale
       );
       if (currentRun.current !== runId) return;
       outcome = { ...outcome, results };
@@ -188,7 +216,7 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
 
   const createScanSession = (criteria: SearchCriteria) => ({
     scanner: createScheduleSearch({
-      listSchedules: (params) => stripe.subscriptionSchedules.list(params),
+      listSchedules,
       accountNumber: criteria.accountNumber,
       confirmationNumber: criteria.confirmationNumber,
     }),
@@ -227,6 +255,7 @@ export const useScheduleSearch = ({ accountId, mode }: SearchScope) => {
     updateDraft,
     search,
     loading,
+    loadingAllSchedules: loading && loadingAllSchedules,
     canSearch,
     canResume,
     criteriaChanged,
